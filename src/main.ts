@@ -48,13 +48,16 @@ events.grabUpdated.on((ev) => {
     state.running = true;
   } else if (ev.kind === "finished") {
     state.running = false;
+    if (!state.loggedIn) return;
     toastOk(ev.message || "抢课已结束");
     loadSelected();
     loadCourses();
   } else if (ev.kind === "result" && ev.success) {
     toastOk(`抢到「${ev.courseName}」`);
-    loadSelected();
-    loadCourses();
+    if (state.loggedIn) {
+      loadSelected();
+      loadCourses();
+    }
   }
   emit();
 });

@@ -51,12 +51,21 @@ type Service struct {
 	grabber *grabber.Grabber
 
 	version string
+
+	baseURL       string
+	emitGrabFn    func(GrabEvent)
+	emitSessionFn func(SessionEvent)
+	notifyFn      func(string)
 }
 
 func New(version string) *Service {
 	return &Service{
-		auth:    auth.NewGDUTAuth(),
-		version: version,
+		auth:          auth.NewGDUTAuth(),
+		version:       version,
+		baseURL:       grabber.GDUTBaseURL,
+		emitGrabFn:    func(ev GrabEvent) { _ = GrabUpdated.Broadcast(ev) },
+		emitSessionFn: func(ev SessionEvent) { _ = SessionChanged.Broadcast(ev) },
+		notifyFn:      notifySuccess,
 	}
 }
 
@@ -80,10 +89,14 @@ func (s *Service) ImportSession(jsessionid string) error {
 	}
 
 	s.mu.Lock()
+	oldGrabber := s.grabber
 	s.auth.SetJSESSIONID(jsessionid)
-	s.grabber = grabber.New(s.auth.GetClient())
-	s.grabber.SetOnResult(func(r grabber.GrabResult) {
-		GrabUpdated.Broadcast(GrabEvent{
+	newG := grabber.NewWithBaseURL(s.auth.GetClient(), s.baseURL)
+	newG.SetOnResult(func(r grabber.GrabResult) {
+		if !s.isCurrentGrabber(newG) {
+			return
+		}
+		s.emitGrabEvent(GrabEvent{
 			Kind:       "result",
 			CourseID:   r.CourseID,
 			CourseName: r.CourseName,
@@ -92,33 +105,36 @@ func (s *Service) ImportSession(jsessionid string) error {
 			Time:       r.Time.Format("15:04:05"),
 		})
 		if r.Success {
-			notifySuccess(r.CourseName)
+			s.notify(r.CourseName)
 		}
 	})
-	s.grabber.SetOnStop(func(reason string) {
+	newG.SetOnStop(func(reason string) {
+		if reason == "expired" || !s.isCurrentGrabber(newG) {
+			return
+		}
 		msg := "抢课已停止"
 		if reason == "completed" {
 			msg = "清单课程已全部处理完"
 		}
-		GrabUpdated.Broadcast(GrabEvent{Kind: "finished", Message: msg})
+		s.emitGrabEvent(GrabEvent{Kind: "finished", Message: msg})
 	})
+	newG.SetOnSessionExpired(func() {
+		s.expireGrabberSession(newG)
+	})
+	s.grabber = newG
 	s.mu.Unlock()
 
-	SessionChanged.Broadcast(SessionEvent{LoggedIn: true})
+	if oldGrabber != nil {
+		oldGrabber.StopGrabbing()
+	}
+
+	s.emitSessionEvent(SessionEvent{LoggedIn: true})
 	return nil
 }
 
 // Logout 登出并停止抢课
 func (s *Service) Logout() {
-	s.mu.Lock()
-	if s.grabber != nil {
-		s.grabber.StopGrabbing()
-	}
-	s.auth.Logout()
-	s.grabber = nil
-	s.mu.Unlock()
-
-	SessionChanged.Broadcast(SessionEvent{LoggedIn: false})
+	s.logout(false)
 }
 
 // ---------- 课程 ----------
@@ -136,7 +152,7 @@ func (s *Service) ListCourses() ([]grabber.Course, error) {
 	for page := 1; page <= 30; page++ {
 		cp, err := g.FetchCourses(page, rows)
 		if err != nil {
-			return nil, s.wrapSessionError(err)
+			return nil, s.wrapSessionError(g, err)
 		}
 		if page == 1 {
 			total = cp.Total
@@ -167,7 +183,7 @@ func (s *Service) SelectedCourses() ([]grabber.Course, error) {
 	}
 	courses, err := g.FetchSelectedCourses()
 	if err != nil {
-		return nil, s.wrapSessionError(err)
+		return nil, s.wrapSessionError(g, err)
 	}
 	return courses, nil
 }
@@ -192,16 +208,16 @@ func (s *Service) CourseSchedule(kcrwdm string) ([]grabber.CourseSchedule, error
 	}
 	schedules, err := g.FetchCourseSchedule(kcrwdm)
 	if err != nil {
-		return nil, s.wrapSessionError(err)
+		return nil, s.wrapSessionError(g, err)
 	}
 	return schedules, nil
 }
 
 var (
-	reSemester = regexp.MustCompile(`选课学期:([^,]+)`)
-	reType     = regexp.MustCompile(`,([^,]+),现在是`)
-	reStage    = regexp.MustCompile(`现在是(.+?)时间`)
-	reLimit    = regexp.MustCompile(`限选\s*(\d+)`)
+	reSemester   = regexp.MustCompile(`选课学期:([^,]+)`)
+	reType       = regexp.MustCompile(`,([^,]+),现在是`)
+	reStage      = regexp.MustCompile(`现在是(.+?)时间`)
+	reLimit      = regexp.MustCompile(`限选\s*(\d+)`)
 	reLimitLoose = regexp.MustCompile(`限选.*?(\d+).*?门`)
 )
 
@@ -213,7 +229,7 @@ func (s *Service) SemesterInfo() (*SemesterInfo, error) {
 	}
 	html, err := g.FetchPageInfo()
 	if err != nil {
-		return nil, s.wrapSessionError(err)
+		return nil, s.wrapSessionError(g, err)
 	}
 
 	info := &SemesterInfo{Semester: "未知", CourseType: "未知", Stage: "未知"}
@@ -256,7 +272,7 @@ func (s *Service) StartGrab(courseIDs []string, courseNames map[string]string, i
 		courseNames = map[string]string{}
 	}
 	g.StartGrabbing(courseIDs, courseNames, time.Duration(intervalSec)*time.Second)
-	GrabUpdated.Broadcast(GrabEvent{Kind: "running"})
+	s.emitGrabEvent(GrabEvent{Kind: "running"})
 	return nil
 }
 
@@ -301,6 +317,61 @@ func (s *Service) ClearGrabResults() {
 
 // ---------- 内部 ----------
 
+func (s *Service) logout(expired bool) {
+	s.mu.Lock()
+	oldGrabber := s.grabber
+	s.auth.Logout()
+	s.grabber = nil
+	s.mu.Unlock()
+
+	if oldGrabber != nil {
+		oldGrabber.StopGrabbing()
+	}
+
+	s.emitSessionEvent(SessionEvent{LoggedIn: false, Expired: expired})
+}
+
+func (s *Service) expireGrabberSession(target *grabber.Grabber) {
+	s.mu.Lock()
+	if s.grabber != target {
+		s.mu.Unlock()
+		return
+	}
+	s.auth.Logout()
+	s.grabber = nil
+	s.mu.Unlock()
+
+	if target != nil {
+		target.StopGrabbing()
+	}
+
+	s.emitSessionEvent(SessionEvent{LoggedIn: false, Expired: true})
+}
+
+func (s *Service) isCurrentGrabber(g *grabber.Grabber) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.grabber == g
+}
+
+func (s *Service) emitGrabEvent(ev GrabEvent) {
+	if s.emitGrabFn != nil {
+		s.emitGrabFn(ev)
+	}
+}
+
+func (s *Service) emitSessionEvent(ev SessionEvent) {
+	if s.emitSessionFn != nil {
+		s.emitSessionFn(ev)
+	}
+}
+
+func (s *Service) notify(courseName string) {
+	if s.notifyFn != nil {
+		s.notifyFn(courseName)
+	}
+}
+
 func (s *Service) currentGrabber() (*grabber.Grabber, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -313,15 +384,18 @@ func (s *Service) currentGrabber() (*grabber.Grabber, error) {
 	return s.grabber, nil
 }
 
-// wrapSessionError 把会话失效的报错转成主动登出 + 事件广播
-func (s *Service) wrapSessionError(err error) error {
+// wrapSessionError 把会话失效的报错转成主动登出 + 单次过期事件广播
+func (s *Service) wrapSessionError(g *grabber.Grabber, err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, grabber.ErrSessionExpired) {
+		s.expireGrabberSession(g)
+		return fmt.Errorf("登录已失效，请重新导入 JSESSIONID")
+	}
 	msg := err.Error()
 	if strings.Contains(msg, "未登录") || strings.Contains(msg, "过期") || strings.Contains(msg, "session") {
-		s.Logout()
-		SessionChanged.Broadcast(SessionEvent{LoggedIn: false, Expired: true})
+		s.expireGrabberSession(g)
 		return fmt.Errorf("登录已失效，请重新导入 JSESSIONID")
 	}
 	return err

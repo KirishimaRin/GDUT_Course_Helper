@@ -1,13 +1,17 @@
 package grabber
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,7 +22,13 @@ const (
 	SelectedCourseAPI = "/xsxklist!getXzkcList.action"
 	DropCourseAPI     = "/xsxklist!getCancel.action"
 	PageInfoAPI       = "/xsxklist!xsmhxsxk.action"
+
+	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+	maxGrabResults   = 1000
 )
+
+// ErrSessionExpired 表示教务系统返回登录页，当前会话已失效
+var ErrSessionExpired = errors.New("未登录或session已过期，请重新导入JSESSIONID")
 
 // Course 课程信息
 type Course struct {
@@ -62,19 +72,31 @@ type GrabResult struct {
 
 // Grabber 抢课器
 type Grabber struct {
-	client   *http.Client
-	results  []GrabResult
-	running  bool
-	mutex    sync.Mutex
-	stopChan chan bool
-	onResult func(GrabResult)
-	onStop   func(reason string)
+	client           *http.Client
+	baseURL          string
+	results          []GrabResult
+	running          bool
+	runID            uint64
+	mutex            sync.Mutex
+	cancel           context.CancelFunc
+	done             chan struct{}
+	onResult         func(GrabResult)
+	onStop           func(reason string)
+	onSessionExpired func()
 }
 
 func New(client *http.Client) *Grabber {
+	return NewWithBaseURL(client, GDUTBaseURL)
+}
+
+func NewWithBaseURL(client *http.Client, baseURL string) *Grabber {
+	baseURL = strings.TrimRight(baseURL, "/")
+	if baseURL == "" {
+		baseURL = GDUTBaseURL
+	}
 	return &Grabber{
-		client:   client,
-		stopChan: make(chan bool),
+		client:  client,
+		baseURL: baseURL,
 	}
 }
 
@@ -85,11 +107,61 @@ func (g *Grabber) SetOnResult(f func(GrabResult)) {
 	g.mutex.Unlock()
 }
 
-// SetOnStop 注册抢课结束回调，reason 为 "stopped"（手动停止）或 "completed"（全部选完）
+// SetOnStop 注册抢课结束回调，reason 为 "stopped"（手动停止）、"completed"（全部选完）或 "expired"（会话失效）
 func (g *Grabber) SetOnStop(f func(reason string)) {
 	g.mutex.Lock()
 	g.onStop = f
 	g.mutex.Unlock()
+}
+
+// SetOnSessionExpired 注册会话失效回调（选课/退课检测到登录页响应时触发）
+func (g *Grabber) SetOnSessionExpired(f func()) {
+	g.mutex.Lock()
+	g.onSessionExpired = f
+	g.mutex.Unlock()
+}
+
+func (g *Grabber) notifySessionExpired() {
+	g.mutex.Lock()
+	fn := g.onSessionExpired
+	g.mutex.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func isSessionExpiredBody(body []byte) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(string(body)))
+	return strings.HasPrefix(trimmed, "<!doctype") || strings.HasPrefix(trimmed, "<html")
+}
+
+func (g *Grabber) doRequest(ctx context.Context, method, path string, body io.Reader, headers map[string]string, checkSession bool) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, g.baseURL+path, body)
+	if err != nil {
+		return nil, fmt.Errorf("创建请求失败: %w", err)
+	}
+
+	req.Header.Set("User-Agent", defaultUserAgent)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("读取响应失败: %w", err)
+	}
+
+	if checkSession && isSessionExpiredBody(respBody) {
+		return nil, ErrSessionExpired
+	}
+
+	return respBody, nil
 }
 
 // FetchCourses 获取课程列表（分页）
@@ -101,33 +173,21 @@ func (g *Grabber) FetchCourses(page, rows int) (*CoursePage, error) {
 		rows = 20
 	}
 
-	data := fmt.Sprintf("sort=kcrwdm&order=asc&page=%d&rows=%d", page, rows)
-
-	req, err := http.NewRequest("POST", GDUTBaseURL+CourseListAPI, strings.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %v", err)
+	form := url.Values{
+		"sort":  {"kcrwdm"},
+		"order": {"asc"},
+		"page":  {strconv.Itoa(page)},
+		"rows":  {strconv.Itoa(rows)},
 	}
 
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Referer", GDUTBaseURL+"/xsxklist!xsmhxsxk.action")
-
-	resp, err := g.client.Do(req)
+	body, err := g.doRequest(context.Background(), http.MethodPost, CourseListAPI, strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
+		"X-Requested-With": "XMLHttpRequest",
+		"Accept":           "application/json, text/javascript, */*; q=0.01",
+		"Referer":          g.baseURL + "/xsxklist!xsmhxsxk.action",
+	}, true)
 	if err != nil {
-		return nil, fmt.Errorf("请求失败: %v", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %v", err)
-	}
-
-	bodyStr := string(body)
-	if strings.HasPrefix(strings.TrimSpace(bodyStr), "<!DOCTYPE") {
-		return nil, fmt.Errorf("未登录或session已过期，请重新导入JSESSIONID")
+		return nil, err
 	}
 
 	var result struct {
@@ -135,7 +195,7 @@ func (g *Grabber) FetchCourses(page, rows int) (*CoursePage, error) {
 		Total int               `json:"total"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("解析响应失败: %v", err)
+		return nil, fmt.Errorf("解析响应失败: %w", err)
 	}
 
 	courses, err := parseCoursesFromRaw(result.Rows)
@@ -153,24 +213,12 @@ func (g *Grabber) FetchCourses(page, rows int) (*CoursePage, error) {
 
 // FetchPageInfo 获取页面信息（调试用）
 func (g *Grabber) FetchPageInfo() (string, error) {
-	req, err := http.NewRequest("GET", GDUTBaseURL+PageInfoAPI, nil)
+	body, err := g.doRequest(context.Background(), http.MethodGet, PageInfoAPI, nil, map[string]string{
+		"Accept":  "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		"Referer": g.baseURL + "/xsxklist!xsmhxsxk.action",
+	}, false)
 	if err != nil {
-		return "", fmt.Errorf("创建请求失败: %v", err)
-	}
-
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Referer", GDUTBaseURL+"/xsxklist!xsmhxsxk.action")
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("请求失败: %v", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("读取响应失败: %v", err)
+		return "", err
 	}
 
 	return string(body), nil
@@ -178,115 +226,52 @@ func (g *Grabber) FetchPageInfo() (string, error) {
 
 // CourseSchedule 课程上课时间
 type CourseSchedule struct {
-    Kcrwdm string `json:"kcrwdm"` // 课程ID
-    Kcmc   string `json:"kcmc"`   // 课程名称
-    Zc     string `json:"zc"`     // 周次
-    Xq     string `json:"xq"`     // 星期
-    Jcdm2  string `json:"jcdm2"`  // 节次代码
+	Kcrwdm string `json:"kcrwdm"` // 课程ID
+	Kcmc   string `json:"kcmc"`   // 课程名称
+	Zc     string `json:"zc"`     // 周次
+	Xq     string `json:"xq"`     // 星期
+	Jcdm2  string `json:"jcdm2"`  // 节次代码
 }
 
 // FetchCourseSchedule 获取课程上课时间
 func (g *Grabber) FetchCourseSchedule(kcrwdm string) ([]CourseSchedule, error) {
-    data := fmt.Sprintf("kcrwdms=%s", kcrwdm)
+	params := url.Values{
+		"kcrwdms": {kcrwdm},
+	}
 
-    req, err := http.NewRequest("GET", GDUTBaseURL+"/xsxklist!getSksj.action?"+data, nil)
-    if err != nil {
-        return nil, fmt.Errorf("创建请求失败: %v", err)
-    }
+	body, err := g.doRequest(context.Background(), http.MethodGet, "/xsxklist!getSksj.action?"+params.Encode(), nil, map[string]string{
+		"Accept":  "application/json, text/javascript, */*; q=0.01",
+		"Referer": g.baseURL + "/xsxklist!xsmhxsxk.action",
+	}, true)
+	if err != nil {
+		return nil, err
+	}
 
-    req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
-    req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-    req.Header.Set("Referer", GDUTBaseURL+"/xsxklist!xsmhxsxk.action")
+	var schedules []CourseSchedule
+	if err := json.Unmarshal(body, &schedules); err != nil {
+		return nil, fmt.Errorf("解析响应失败: %w", err)
+	}
 
-    resp, err := g.client.Do(req)
-    if err != nil {
-        return nil, fmt.Errorf("请求失败: %v", err)
-    }
-    defer resp.Body.Close()
-
-    body, err := io.ReadAll(resp.Body)
-    if err != nil {
-        return nil, fmt.Errorf("读取响应失败: %v", err)
-    }
-
-    bodyStr := string(body)
-    if strings.HasPrefix(strings.TrimSpace(bodyStr), "<!DOCTYPE") {
-        return nil, fmt.Errorf("未登录或session已过期")
-    }
-
-    // 解析JSON响应
-    var schedules []CourseSchedule
-    if err := json.Unmarshal(body, &schedules); err != nil {
-        // 可能是空对象或其他格式
-        return nil, fmt.Errorf("解析响应失败: %v", err)
-    }
-
-    return schedules, nil
-}
-
-// FetchAllCourseSchedules 获取学生所有已选课程的上课时间
-func (g *Grabber) FetchAllCourseSchedules() ([]CourseSchedule, error) {
-    req, err := http.NewRequest("GET", GDUTBaseURL+"/xsxklist!getXsAllSksj.action?xnxqdm=202601", nil)
-    if err != nil {
-        return nil, fmt.Errorf("创建请求失败: %v", err)
-    }
-
-    req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
-    req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-    req.Header.Set("Referer", GDUTBaseURL+"/xsxklist!xsmhxsxk.action")
-
-    resp, err := g.client.Do(req)
-    if err != nil {
-        return nil, fmt.Errorf("请求失败: %v", err)
-    }
-    defer resp.Body.Close()
-
-    body, err := io.ReadAll(resp.Body)
-    if err != nil {
-        return nil, fmt.Errorf("读取响应失败: %v", err)
-    }
-
-    bodyStr := string(body)
-    if strings.HasPrefix(strings.TrimSpace(bodyStr), "<!DOCTYPE") {
-        return nil, fmt.Errorf("未登录或session已过期")
-    }
-
-    // 解析JSON响应
-    var schedules []CourseSchedule
-    if err := json.Unmarshal(body, &schedules); err != nil {
-        return nil, fmt.Errorf("解析响应失败: %v", err)
-    }
-
-    return schedules, nil
+	return schedules, nil
 }
 
 // FetchSelectedCourses 获取已选课程
 func (g *Grabber) FetchSelectedCourses() ([]Course, error) {
-	req, err := http.NewRequest("POST", GDUTBaseURL+SelectedCourseAPI, strings.NewReader("sort=kcrwdm&order=asc&page=1&rows=500"))
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %v", err)
+	form := url.Values{
+		"sort":  {"kcrwdm"},
+		"order": {"asc"},
+		"page":  {"1"},
+		"rows":  {"500"},
 	}
 
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Referer", GDUTBaseURL+"/xsxklist!xsmhxkList.action")
-
-	resp, err := g.client.Do(req)
+	body, err := g.doRequest(context.Background(), http.MethodPost, SelectedCourseAPI, strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
+		"X-Requested-With": "XMLHttpRequest",
+		"Accept":           "application/json, text/javascript, */*; q=0.01",
+		"Referer":          g.baseURL + "/xsxklist!xsmhxkList.action",
+	}, true)
 	if err != nil {
-		return nil, fmt.Errorf("请求失败: %v", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %v", err)
-	}
-
-	bodyStr := string(body)
-	if strings.HasPrefix(strings.TrimSpace(bodyStr), "<!DOCTYPE") {
-		return nil, fmt.Errorf("未登录或session已过期")
+		return nil, err
 	}
 
 	var withRows struct {
@@ -356,50 +341,46 @@ func getInt(m map[string]interface{}, key string) int {
 
 // DropCourse 退选
 func (g *Grabber) DropCourse(courseID, courseName, jxbdm string) GrabResult {
-	data := fmt.Sprintf("jxbdm=%s&kcrwdm=%s&kcmc=%s", jxbdm, courseID, courseName)
+	return g.DropCourseContext(context.Background(), courseID, courseName, jxbdm)
+}
 
-	req, err := http.NewRequest("POST", GDUTBaseURL+DropCourseAPI, strings.NewReader(data))
-	if err != nil {
-		return GrabResult{
-			CourseID:   courseID,
-			CourseName: courseName,
-			Success:    false,
-			Message:    fmt.Sprintf("创建请求失败: %v", err),
-			Time:       time.Now(),
-		}
+// DropCourseContext 支持上下文取消的退选
+func (g *Grabber) DropCourseContext(ctx context.Context, courseID, courseName, jxbdm string) GrabResult {
+	res, err := g.dropCourse(ctx, courseID, courseName, jxbdm)
+	if errors.Is(err, ErrSessionExpired) {
+		g.notifySessionExpired()
+	}
+	return res
+}
+
+func (g *Grabber) dropCourse(ctx context.Context, courseID, courseName, jxbdm string) (GrabResult, error) {
+	form := url.Values{
+		"jxbdm":  {jxbdm},
+		"kcrwdm": {courseID},
+		"kcmc":   {courseName},
 	}
 
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Accept", "text/plain, */*; q=0.01")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Referer", GDUTBaseURL+"/xsxklist!xsmhxsxk.action")
-
-	resp, err := g.client.Do(req)
+	body, err := g.doRequest(ctx, http.MethodPost, DropCourseAPI, strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
+		"X-Requested-With": "XMLHttpRequest",
+		"Accept":           "text/plain, */*; q=0.01",
+		"Referer":          g.baseURL + "/xsxklist!xsmhxsxk.action",
+	}, true)
 	if err != nil {
+		msg := err.Error()
+		if errors.Is(err, ErrSessionExpired) {
+			msg = "登录已失效，请重新导入 JSESSIONID"
+		}
 		return GrabResult{
 			CourseID:   courseID,
 			CourseName: courseName,
 			Success:    false,
-			Message:    fmt.Sprintf("请求失败: %v", err),
+			Message:    msg,
 			Time:       time.Now(),
-		}
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return GrabResult{
-			CourseID:   courseID,
-			CourseName: courseName,
-			Success:    false,
-			Message:    fmt.Sprintf("读取响应失败: %v", err),
-			Time:       time.Now(),
-		}
+		}, err
 	}
 
 	ret := strings.TrimSpace(string(body))
-
 	if ret == "1" {
 		return GrabResult{
 			CourseID:   courseID,
@@ -407,7 +388,7 @@ func (g *Grabber) DropCourse(courseID, courseName, jxbdm string) GrabResult {
 			Success:    true,
 			Message:    "退选成功",
 			Time:       time.Now(),
-		}
+		}, nil
 	}
 
 	return GrabResult{
@@ -416,55 +397,50 @@ func (g *Grabber) DropCourse(courseID, courseName, jxbdm string) GrabResult {
 		Success:    false,
 		Message:    ret,
 		Time:       time.Now(),
-	}
+	}, nil
 }
 
 // SelectCourse 选课
 func (g *Grabber) SelectCourse(courseID, courseName string) GrabResult {
-	data := fmt.Sprintf("kcrwdm=%s&kcmc=%s", courseID, courseName)
+	return g.SelectCourseContext(context.Background(), courseID, courseName)
+}
 
-	req, err := http.NewRequest("POST", GDUTBaseURL+SelectCourseAPI, strings.NewReader(data))
-	if err != nil {
-		return GrabResult{
-			CourseID:   courseID,
-			CourseName: courseName,
-			Success:    false,
-			Message:    fmt.Sprintf("创建请求失败: %v", err),
-			Time:       time.Now(),
-		}
+// SelectCourseContext 支持上下文取消的选课
+func (g *Grabber) SelectCourseContext(ctx context.Context, courseID, courseName string) GrabResult {
+	res, err := g.selectCourse(ctx, courseID, courseName)
+	if errors.Is(err, ErrSessionExpired) {
+		g.notifySessionExpired()
+	}
+	return res
+}
+
+func (g *Grabber) selectCourse(ctx context.Context, courseID, courseName string) (GrabResult, error) {
+	form := url.Values{
+		"kcrwdm": {courseID},
+		"kcmc":   {courseName},
 	}
 
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Referer", GDUTBaseURL+"/xskjcjxx!kjcjList.action")
-
-	resp, err := g.client.Do(req)
+	body, err := g.doRequest(ctx, http.MethodPost, SelectCourseAPI, strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
+		"X-Requested-With": "XMLHttpRequest",
+		"Accept":           "application/json, text/javascript, */*; q=0.01",
+		"Referer":          g.baseURL + "/xskjcjxx!kjcjList.action",
+	}, true)
 	if err != nil {
+		msg := err.Error()
+		if errors.Is(err, ErrSessionExpired) {
+			msg = "登录已失效，请重新导入 JSESSIONID"
+		}
 		return GrabResult{
 			CourseID:   courseID,
 			CourseName: courseName,
 			Success:    false,
-			Message:    fmt.Sprintf("请求失败: %v", err),
+			Message:    msg,
 			Time:       time.Now(),
-		}
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return GrabResult{
-			CourseID:   courseID,
-			CourseName: courseName,
-			Success:    false,
-			Message:    fmt.Sprintf("读取响应失败: %v", err),
-			Time:       time.Now(),
-		}
+		}, err
 	}
 
 	ret := strings.TrimSpace(string(body))
-
 	if ret == "1" {
 		return GrabResult{
 			CourseID:   courseID,
@@ -472,7 +448,7 @@ func (g *Grabber) SelectCourse(courseID, courseName string) GrabResult {
 			Success:    true,
 			Message:    "选课成功",
 			Time:       time.Now(),
-		}
+		}, nil
 	}
 
 	message := parseErrorMessage(ret)
@@ -482,7 +458,7 @@ func (g *Grabber) SelectCourse(courseID, courseName string) GrabResult {
 		Success:    false,
 		Message:    message,
 		Time:       time.Now(),
-	}
+	}, nil
 }
 
 func parseErrorMessage(ret string) string {
@@ -502,112 +478,202 @@ func parseErrorMessage(ret string) string {
 	}
 }
 
+func shouldRemoveFromQueue(r GrabResult) bool {
+	if r.Success {
+		return true
+	}
+	switch r.Message {
+	case "已选该课程", "上课时间有冲突", "超出选课要求门数":
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *Grabber) appendResult(r GrabResult) {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	g.results = append(g.results, r)
+	if len(g.results) > maxGrabResults {
+		excess := len(g.results) - maxGrabResults
+		copy(g.results, g.results[excess:])
+		clear(g.results[maxGrabResults:])
+		g.results = g.results[:maxGrabResults]
+	}
+}
+
 // StartGrabbing 开始抢课（并发版本）
 func (g *Grabber) StartGrabbing(courseIDs []string, courseNames map[string]string, interval time.Duration) {
+	// 拷贝并去重目标课程列表，避免调用方并发修改入参
+	seen := make(map[string]struct{}, len(courseIDs))
+	remaining := make([]string, 0, len(courseIDs))
+	for _, id := range courseIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		remaining = append(remaining, id)
+	}
+	if len(remaining) == 0 {
+		return
+	}
+
+	names := make(map[string]string, len(courseNames))
+	for k, v := range courseNames {
+		names[k] = v
+	}
+
+	if interval <= 0 {
+		interval = time.Second
+	}
+
 	g.mutex.Lock()
 	if g.running {
 		g.mutex.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	g.running = true
+	g.runID++
+	myRunID := g.runID
+	g.cancel = cancel
+	g.done = done
 	g.mutex.Unlock()
 
 	go func() {
-		g.mutex.Lock()
-		onResult, onStop := g.onResult, g.onStop
-		g.mutex.Unlock()
+		stopReason := "stopped"
+		defer func() {
+			cancel()
+			g.mutex.Lock()
+			isLatest := g.runID == myRunID
+			if isLatest {
+				g.running = false
+				g.cancel = nil
+			}
+			onStop := g.onStop
+			onExpired := g.onSessionExpired
+			g.mutex.Unlock()
+
+			if stopReason == "expired" && onExpired != nil {
+				onExpired()
+			}
+			if isLatest && onStop != nil {
+				onStop(stopReason)
+			}
+			close(done)
+		}()
 
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
-		// 使用channel控制并发
-		concurrency := len(courseIDs) // 每门课一个goroutine
+		concurrency := len(remaining)
 		if concurrency > 5 {
-			concurrency = 5 // 最大并发数限制为5
+			concurrency = 5
 		}
 		sem := make(chan struct{}, concurrency)
 
 		for {
+			if ctx.Err() != nil {
+				stopReason = "stopped"
+				return
+			}
+
 			select {
-			case <-g.stopChan:
-				g.mutex.Lock()
-				g.running = false
-				g.mutex.Unlock()
-				if onStop != nil {
-					onStop("stopped")
-				}
+			case <-ctx.Done():
+				stopReason = "stopped"
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					stopReason = "stopped"
+					return
+				}
+
 				var wg sync.WaitGroup
-				var mu sync.Mutex
+				var roundMu sync.Mutex
+				roundResults := make(map[string]GrabResult, len(remaining))
+				var expired atomic.Bool
 
-				for _, id := range courseIDs {
-					wg.Add(1)
-					sem <- struct{}{} // 获取信号量
-
-					go func(courseID string) {
-						defer wg.Done()
-						defer func() { <-sem }() // 释放信号量
-
-						name := courseNames[courseID]
-						result := g.SelectCourse(courseID, name)
-
-						mu.Lock()
-						g.results = append(g.results, result)
-						mu.Unlock()
-
-						if onResult != nil {
-							onResult(result)
+				for _, id := range remaining {
+					if ctx.Err() != nil {
+						break
+					}
+					select {
+					case <-ctx.Done():
+					case sem <- struct{}{}:
+						if ctx.Err() != nil {
+							<-sem
+							break
 						}
+						wg.Add(1)
+						go func(courseID string) {
+							defer wg.Done()
+							defer func() { <-sem }()
 
-						if result.Success {
-							fmt.Printf("[%s] ✓ 选课成功: %s\n", time.Now().Format("15:04:05"), name)
-						} else {
-							fmt.Printf("[%s] ✗ 选课失败: %s - %s\n", time.Now().Format("15:04:05"), name, result.Message)
-						}
-					}(id)
+							name := names[courseID]
+							result, err := g.selectCourse(ctx, courseID, name)
+							if errors.Is(err, ErrSessionExpired) {
+								if expired.CompareAndSwap(false, true) {
+									cancel()
+								}
+								return
+							}
+							if err != nil && (errors.Is(err, context.Canceled) || ctx.Err() != nil) {
+								return
+							}
+
+							g.appendResult(result)
+
+							roundMu.Lock()
+							roundResults[courseID] = result
+							roundMu.Unlock()
+
+							g.mutex.Lock()
+							onResult := g.onResult
+							g.mutex.Unlock()
+							if onResult != nil {
+								onResult(result)
+							}
+
+							if result.Success {
+								fmt.Printf("[%s] ✓ 选课成功: %s\n", time.Now().Format("15:04:05"), name)
+							} else {
+								fmt.Printf("[%s] ✗ 选课失败: %s - %s\n", time.Now().Format("15:04:05"), name, result.Message)
+							}
+						}(id)
+					}
+					if ctx.Err() != nil {
+						break
+					}
 				}
 
 				wg.Wait()
 
-				// 重新计算剩余课程
-				mu.Lock()
-				newRemaining := []string{}
-				for _, id := range courseIDs {
-					name := courseNames[id]
-					shouldKeep := true
+				if expired.Load() {
+					stopReason = "expired"
+					return
+				}
+				if ctx.Err() != nil {
+					stopReason = "stopped"
+					return
+				}
 
-					// 检查最新结果
-					for i := len(g.results) - 1; i >= 0; i-- {
-						r := g.results[i]
-						if r.CourseName == name {
-							if r.Success {
-								shouldKeep = false
-							} else {
-								switch r.Message {
-								case "已选该课程", "上课时间有冲突", "超出选课要求门数":
-									shouldKeep = false
-								}
-							}
-							break
-						}
-					}
-
-					if shouldKeep {
+				// 仅依据本轮结果按 CourseID 精确过滤剩余课程，避免同名不同教学班误踢
+				newRemaining := make([]string, 0, len(remaining))
+				for _, id := range remaining {
+					r, ok := roundResults[id]
+					if !ok || !shouldRemoveFromQueue(r) {
 						newRemaining = append(newRemaining, id)
 					}
 				}
-				courseIDs = newRemaining
-				mu.Unlock()
+				remaining = newRemaining
 
-				if len(courseIDs) == 0 {
+				if len(remaining) == 0 {
 					fmt.Printf("[%s] 所有课程已选完\n", time.Now().Format("15:04:05"))
-					g.mutex.Lock()
-					g.running = false
-					g.mutex.Unlock()
-					if onStop != nil {
-						onStop("completed")
-					}
+					stopReason = "completed"
 					return
 				}
 			}
@@ -615,20 +681,40 @@ func (g *Grabber) StartGrabbing(courseIDs []string, courseNames map[string]strin
 	}()
 }
 
+// StopGrabbing 停止抢课（幂等、不阻塞，并立即取消在途请求）
 func (g *Grabber) StopGrabbing() {
 	g.mutex.Lock()
-	defer g.mutex.Unlock()
-	if g.running {
-		g.stopChan <- true
+	cancel := g.cancel
+	g.cancel = nil
+	g.running = false
+	g.mutex.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Wait 等待当前或最近一次抢课协程完全退出
+func (g *Grabber) Wait() {
+	g.mutex.Lock()
+	done := g.done
+	g.mutex.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
 func (g *Grabber) GetResults() []GrabResult {
-	return g.results
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	out := make([]GrabResult, len(g.results))
+	copy(out, g.results)
+	return out
 }
 
 func (g *Grabber) ClearResults() {
+	g.mutex.Lock()
 	g.results = nil
+	g.mutex.Unlock()
 }
 
 func (g *Grabber) IsRunning() bool {

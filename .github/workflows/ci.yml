@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test (with race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install mygo CLI
+        run: go install github.com/egoist/mygo/cmd/mygo@v0.6.4
+
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Generate mygo TypeScript bindings
+        run: mygo generate
+
+      - name: Frontend typecheck
+        run: bun x tsc --noEmit
