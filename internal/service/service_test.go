@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -183,4 +184,122 @@ func TestServiceStatusImportLogoutConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 	svc.Logout()
+}
+
+func TestVerifyAndImportCookies(t *testing.T) {
+	t.Run("rejects pre-login JSESSIONID returning login form", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body><form id="login_form"></form></body></html>`))
+		}))
+		defer srv.Close()
+
+		svc, sessionEvents, _, _ := newTestService(srv.URL)
+		ok, err := VerifyAndImportCookies(context.Background(), svc, "prelogin-sid", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ok || svc.Status().LoggedIn || len(*sessionEvents) != 0 {
+			t.Fatalf("expected unauthenticated reject, got ok=%v loggedIn=%v events=%d", ok, svc.Status().LoggedIn, len(*sessionEvents))
+		}
+	})
+
+	t.Run("rejects welcome page 302 redirect to authserver", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/login!welcome.action" {
+				http.Redirect(w, r, "https://authserver.gdut.edu.cn/authserver/login", http.StatusFound)
+				return
+			}
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>redirect</body></html>`))
+		}))
+		defer srv.Close()
+
+		svc, _, _, _ := newTestService(srv.URL)
+		ok, err := VerifyAndImportCookies(context.Background(), svc, "redirect-sid", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ok || svc.Status().LoggedIn {
+			t.Fatalf("expected reject on 302, got ok=%v loggedIn=%v", ok, svc.Status().LoggedIn)
+		}
+	})
+
+	t.Run("accepts valid session with JSON course API and forwards sibling cookies", func(t *testing.T) {
+		var gotJSID, gotRoute string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if c, err := r.Cookie("JSESSIONID"); err == nil {
+				gotJSID = c.Value
+			}
+			if c, err := r.Cookie("route"); err == nil {
+				gotRoute = c.Value
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"rows":[],"total":0}`))
+		}))
+		defer srv.Close()
+
+		svc, sessionEvents, _, _ := newTestService(srv.URL)
+		ok, err := VerifyAndImportCookies(context.Background(), svc, "valid-sid", []*http.Cookie{
+			{Name: "JSESSIONID", Value: "valid-sid"},
+			{Name: "route", Value: "node-a"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ok || !svc.Status().LoggedIn {
+			t.Fatalf("expected authenticated import, got ok=%v loggedIn=%v", ok, svc.Status().LoggedIn)
+		}
+		if gotJSID != "valid-sid" || gotRoute != "node-a" {
+			t.Fatalf("expected JSESSIONID=valid-sid and route=node-a, got %q / %q", gotJSID, gotRoute)
+		}
+		if len(*sessionEvents) != 1 || !(*sessionEvents)[0].LoggedIn {
+			t.Fatalf("expected 1 login event, got %+v", *sessionEvents)
+		}
+	})
+
+	t.Run("accepts authenticated welcome dashboard outside course selection window", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+			if r.URL.Path == "/login!welcome.action" {
+				_, _ = w.Write([]byte(`<!DOCTYPE html><html><head><title>欢迎</title></head><body>学生主界面</body></html>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>当前不在选课时间</body></html>`))
+		}))
+		defer srv.Close()
+
+		svc, _, _, _ := newTestService(srv.URL)
+		ok, err := VerifyAndImportCookies(context.Background(), svc, "offseason-sid", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ok || !svc.Status().LoggedIn {
+			t.Fatalf("expected authenticated off-season import, got ok=%v loggedIn=%v", ok, svc.Status().LoggedIn)
+		}
+	})
+}
+
+func TestCookieClearerOnlyOnExplicitLogout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>登录页</body></html>`))
+	}))
+	defer srv.Close()
+
+	svc, _, _, _ := newTestService(srv.URL)
+	cleared := 0
+	SetCookieClearer(svc, func() { cleared++ })
+
+	// 1. 会话过期不应清 WebView Cookie（保留本次 CAS 态以便一键重登）
+	_ = svc.ImportSession("sid-1")
+	_, _ = svc.ListCourses()
+	if cleared != 0 {
+		t.Fatalf("expected cookie clearer not called on expiry, got %d", cleared)
+	}
+
+	// 2. 主动登出必须清 WebView Cookie
+	_ = svc.ImportSession("sid-2")
+	svc.Logout()
+	if cleared != 1 {
+		t.Fatalf("expected cookie clearer called once on explicit logout, got %d", cleared)
+	}
 }

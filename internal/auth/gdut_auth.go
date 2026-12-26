@@ -49,17 +49,36 @@ func NewGDUTAuthWithBaseURL(baseURL string) *GDUTAuth {
 
 // SetJSESSIONID 设置JSESSIONID，创建独立的新 http.Client 避免与在途请求竞争 Jar
 func (g *GDUTAuth) SetJSESSIONID(jsessionid string) {
+	g.SetSessionCookies(jsessionid, nil)
+}
+
+// SetSessionCookies 设置 JSESSIONID 及同域附加 Cookie（如负载均衡粘性 Cookie），创建独立的新 http.Client
+func (g *GDUTAuth) SetSessionCookies(jsessionid string, extra []*http.Cookie) {
 	jar, _ := cookiejar.New(nil)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	if u, err := url.Parse(g.baseURL); err == nil {
-		jar.SetCookies(u, []*http.Cookie{
-			{
+		cookies := make([]*http.Cookie, 0, len(extra)+1)
+		hasJSID := false
+		for _, c := range extra {
+			if c == nil || c.Name == "" {
+				continue
+			}
+			cp := *c
+			if cp.Name == "JSESSIONID" {
+				cp.Value = jsessionid
+				hasJSID = true
+			}
+			cookies = append(cookies, &cp)
+		}
+		if !hasJSID {
+			cookies = append(cookies, &http.Cookie{
 				Name:  "JSESSIONID",
 				Value: jsessionid,
-			},
-		})
+			})
+		}
+		jar.SetCookies(u, cookies)
 	}
 	g.jsessionid = jsessionid
 	g.client = newHTTPClient(jar)

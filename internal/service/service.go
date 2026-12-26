@@ -3,8 +3,10 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -52,10 +54,12 @@ type Service struct {
 
 	version string
 
-	baseURL       string
-	emitGrabFn    func(GrabEvent)
-	emitSessionFn func(SessionEvent)
-	notifyFn      func(string)
+	baseURL        string
+	emitGrabFn     func(GrabEvent)
+	emitSessionFn  func(SessionEvent)
+	notifyFn       func(string)
+	openLoginFn    func() error
+	clearCookiesFn func()
 }
 
 func New(version string) *Service {
@@ -67,6 +71,52 @@ func New(version string) *Service {
 		emitSessionFn: func(ev SessionEvent) { _ = SessionChanged.Broadcast(ev) },
 		notifyFn:      notifySuccess,
 	}
+}
+
+// SetLoginHandler 注入内置登录窗口打开函数（包级函数，避免被 mygo.BindAs 暴露为前端 IPC）
+func SetLoginHandler(s *Service, fn func() error) {
+	s.mu.Lock()
+	s.openLoginFn = fn
+	s.mu.Unlock()
+}
+
+// SetCookieClearer 注入主动登出时的 WebView Cookie 清理函数
+func SetCookieClearer(s *Service, fn func()) {
+	s.mu.Lock()
+	s.clearCookiesFn = fn
+	s.mu.Unlock()
+}
+
+// OpenLoginWindow 打开内置教务系统登录窗口
+func (s *Service) OpenLoginWindow() error {
+	s.mu.Lock()
+	fn := s.openLoginFn
+	s.mu.Unlock()
+	if fn == nil {
+		return errors.New("内置登录窗口暂不可用，请展开下方手动导入 JSESSIONID")
+	}
+	return fn()
+}
+
+// VerifyAndImportCookies 探测从内置登录窗提取的 Cookie 是否已通过认证，有效时自动建立会话
+func VerifyAndImportCookies(ctx context.Context, s *Service, jsessionid string, cookies []*http.Cookie) (bool, error) {
+	jsessionid = strings.TrimSpace(jsessionid)
+	if jsessionid == "" {
+		return false, nil
+	}
+	probeAuth := auth.NewGDUTAuthWithBaseURL(s.baseURL)
+	probeAuth.SetSessionCookies(jsessionid, cookies)
+	probeGrabber := grabber.NewWithBaseURL(probeAuth.GetClient(), s.baseURL)
+	if err := probeGrabber.CheckSession(ctx); err != nil {
+		if errors.Is(err, grabber.ErrSessionExpired) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := s.importSessionCookies(jsessionid, cookies); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ---------- 会话 ----------
@@ -83,6 +133,10 @@ func (s *Service) Status() SessionStatus {
 
 // ImportSession 导入 JSESSIONID 建立会话
 func (s *Service) ImportSession(jsessionid string) error {
+	return s.importSessionCookies(jsessionid, nil)
+}
+
+func (s *Service) importSessionCookies(jsessionid string, cookies []*http.Cookie) error {
 	jsessionid = strings.TrimSpace(jsessionid)
 	if jsessionid == "" {
 		return errors.New("请填写 JSESSIONID")
@@ -90,7 +144,7 @@ func (s *Service) ImportSession(jsessionid string) error {
 
 	s.mu.Lock()
 	oldGrabber := s.grabber
-	s.auth.SetJSESSIONID(jsessionid)
+	s.auth.SetSessionCookies(jsessionid, cookies)
 	newG := grabber.NewWithBaseURL(s.auth.GetClient(), s.baseURL)
 	newG.SetOnResult(func(r grabber.GrabResult) {
 		if !s.isCurrentGrabber(newG) {
@@ -320,12 +374,17 @@ func (s *Service) ClearGrabResults() {
 func (s *Service) logout(expired bool) {
 	s.mu.Lock()
 	oldGrabber := s.grabber
+	clearFn := s.clearCookiesFn
 	s.auth.Logout()
 	s.grabber = nil
 	s.mu.Unlock()
 
 	if oldGrabber != nil {
 		oldGrabber.StopGrabbing()
+	}
+	// 仅主动登出时清 WebView Cookie；会话过期保留本次运行的 CAS 态便于一键重登
+	if !expired && clearFn != nil {
+		clearFn()
 	}
 
 	s.emitSessionEvent(SessionEvent{LoggedIn: false, Expired: expired})

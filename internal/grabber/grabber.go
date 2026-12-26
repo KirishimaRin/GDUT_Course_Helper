@@ -135,6 +135,63 @@ func isSessionExpiredBody(body []byte) bool {
 	return strings.HasPrefix(trimmed, "<!doctype") || strings.HasPrefix(trimmed, "<html")
 }
 
+func isLoginPageHTML(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, `id="login_form"`) ||
+		strings.Contains(lower, `id='login_form'`) ||
+		strings.Contains(lower, "authserver.gdut.edu.cn")
+}
+
+// CheckSession 探测当前 Cookie 是否已通过教务系统登录校验。
+// 优先探测选课列表 JSON 接口；若非选课时间返回 HTML，则二次探测欢迎页（禁止跟随跳转），
+// 排除登录表单与 authserver 重定向，避免把未登录前下发的空 JSESSIONID 误判为已登录。
+func (g *Grabber) CheckSession(ctx context.Context) error {
+	form := url.Values{
+		"page": {"1"},
+		"rows": {"1"},
+	}
+	_, err := g.doRequest(ctx, http.MethodPost, CourseListAPI, strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
+		"X-Requested-With": "XMLHttpRequest",
+		"Accept":           "application/json, text/javascript, */*; q=0.01",
+		"Referer":          g.baseURL + PageInfoAPI,
+	}, true)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, ErrSessionExpired) {
+		return err
+	}
+
+	noRedirectClient := *g.client
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.baseURL+"/login!welcome.action", nil)
+	if err != nil {
+		return fmt.Errorf("创建请求失败: %w", err)
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return ErrSessionExpired
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return fmt.Errorf("读取响应失败: %w", err)
+	}
+	if len(strings.TrimSpace(string(body))) == 0 || isLoginPageHTML(body) {
+		return ErrSessionExpired
+	}
+	return nil
+}
+
 func (g *Grabber) doRequest(ctx context.Context, method, path string, body io.Reader, headers map[string]string, checkSession bool) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, g.baseURL+path, body)
 	if err != nil {

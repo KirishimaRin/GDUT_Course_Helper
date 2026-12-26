@@ -342,6 +342,10 @@ export async function handleGrabEvent(ev: GrabEvent) {
 
 // ---------- IPC 封装 ----------
 
+export async function openLoginWindow(): Promise<void> {
+  await App.openLoginWindow();
+}
+
 export async function importSession(jsessionid: string): Promise<void> {
   await App.importSession(jsessionid); // 成功后 sessionChanged 事件驱动切换视图
 }
