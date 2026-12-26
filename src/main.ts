@@ -5,8 +5,7 @@ import { renderLogin } from "./login";
 import { renderMain } from "./app";
 import { initToastHost, refreshIcons } from "./ui";
 import {
-  state, emit, resetRenders, loadAll, loadCourses, loadSelected,
-  fetchGrabResults, pushLog, toastOk,
+  state, emit, resetRenders, resetRunState, loadAll, fetchGrabResults, handleGrabEvent,
 } from "./store";
 
 const root = document.getElementById("app")!;
@@ -16,7 +15,8 @@ function showLogin(expired = false) {
   if (view === "login") return;
   view = "login";
   resetRenders();
-  state.running = false;
+  resetRunState();
+  document.documentElement.style.setProperty("--dock-h", "0px");
   renderLogin(root, expired);
   refreshIcons();
 }
@@ -43,29 +43,14 @@ events.sessionChanged.on((ev) => {
 });
 
 events.grabUpdated.on((ev) => {
-  pushLog(ev);
-  if (ev.kind === "running") {
-    state.running = true;
-  } else if (ev.kind === "finished") {
-    state.running = false;
-    if (!state.loggedIn) return;
-    toastOk(ev.message || "抢课已结束");
-    loadSelected();
-    loadCourses();
-  } else if (ev.kind === "result" && ev.success) {
-    toastOk(`抢到「${ev.courseName}」`);
-    if (state.loggedIn) {
-      loadSelected();
-      loadCourses();
-    }
-  }
-  emit();
+  handleGrabEvent(ev);
 });
 
 (async () => {
   try {
     const s = await App.status();
     state.version = s.version;
+    state.loggedIn = s.loggedIn;
     if (s.loggedIn) await showMain();
     else showLogin();
   } catch {

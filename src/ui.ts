@@ -16,19 +16,26 @@ export function esc(s: string | undefined | null): string {
     .replace(/'/g, "&#39;");
 }
 
-export function refreshIcons() {
-  createIcons({ icons, attrs: { width: 15, height: 15 } });
+/** 只替换 root 内尚未渲染的 <i data-lucide>；局部更新时传入新插入的节点 */
+export function refreshIcons(root: Element | Document = document) {
+  createIcons({ icons, root, attrs: { width: 15, height: 15 } });
 }
 
 export function initToastHost() {
   document.addEventListener("gch-toast", (e) => {
     const { msg, kind } = (e as CustomEvent).detail as { msg: string; kind: "ok" | "err" };
+    let host = document.getElementById("toastHost");
+    if (!host) {
+      host = h(`<div id="toastHost" class="gh-toasts" aria-live="polite"></div>`);
+      document.body.appendChild(host);
+    }
     const t = h(`<div class="gh-toast ${kind === "err" ? "is-err" : ""}"></div>`);
     t.innerHTML = kind === "err" ? "✕" : "✓";
     const span = document.createElement("span");
     span.textContent = msg;
     t.appendChild(span);
-    document.body.appendChild(t);
+    host.appendChild(t);
+    while (host.children.length > 4) host.firstElementChild!.remove();
     setTimeout(() => t.classList.add("out"), 2600);
     setTimeout(() => t.remove(), 3000);
   });

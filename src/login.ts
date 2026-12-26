@@ -20,14 +20,14 @@ export function renderLogin(root: HTMLElement, expired: boolean) {
           <span>导入并登录</span>
         </button>
         <details class="login-help">
-          <summary>怎么获取 JSESSIONID？</summary>
+          <summary>如何获取 JSESSIONID</summary>
           <ol>
-            <li>浏览器登录教务系统 <span class="mono">jxfw.gdut.edu.cn</span></li>
-            <li>按 F12 打开开发者工具 → 应用/Storage → Cookies</li>
-            <li>复制 <span class="mono">JSESSIONID</span> 的值粘贴到上面</li>
+            <li>在浏览器登录教务系统 <span class="mono">jxfw.gdut.edu.cn</span></li>
+            <li>按 <span class="mono">F12</span> 打开开发者工具，进入「应用 / Storage」→「Cookies」</li>
+            <li>复制 <span class="mono">JSESSIONID</span> 的值粘贴到上方输入框</li>
           </ol>
         </details>
-        <div class="login-foot">会话只保存在本机内存，关闭应用即清除</div>
+        <div class="login-foot">会话仅保存在本机内存，关闭应用即清除</div>
       </div>
     </div>
   `;

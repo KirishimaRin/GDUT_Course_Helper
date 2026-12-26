@@ -59,7 +59,9 @@ func main() {
 			MinHeight:       600,
 			StateKey:        "main",
 			Hidden:          true,
-			BackgroundColor: "#eef1f5",
+			TitleBarStyle:   mygo.TitleBarHiddenInset,
+			TitleBarHeight:  46,
+			BackgroundColor: "light-dark(#eef1f5, #0c0f14)", // 与 src/style.css 的 --gh-bg 保持同步，避免暗色启动白闪
 		})
 		win.SetIcon(appIcon)
 		win.OnReadyToShow(win.Show)

@@ -48,4 +48,5 @@ Thumbs.db
 
 # Local AI tool state
 .mimosa/
+.tmp/
 HANDOFF.md
