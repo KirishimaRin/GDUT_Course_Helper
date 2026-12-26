@@ -46,4 +46,5 @@ jobs:
             build/windows-amd64/*
             build/linux-amd64/*
             build/darwin-arm64/*.zip
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
